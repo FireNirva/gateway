@@ -12,6 +12,8 @@ import { PumpSwap } from '../pumpswap';
 import { PumpSwapConfig } from '../pumpswap.config';
 import { PumpSwapAmmExecuteSwapRequest, PumpSwapAmmExecuteSwapRequestType } from '../schemas';
 
+import { isPoolBaseMint, prefetchRequests } from './requestPlan';
+
 // Compute-unit ceiling for a PumpSwap swap (sell/buy + WSOL wrap/unwrap +
 // optional volume-accumulator ix). Matches the raydium AMM budget; unused CU
 // is free, only the priority *price* per CU is paid.
@@ -26,7 +28,7 @@ const SOL_NATIVE_MINT = 'So11111111111111111111111111111111111111112';
  * error to its normal handler instead of selling into the wrong pool).
  */
 async function assertBaseMatchesPool(solana: Solana, baseToken: string, poolBaseMint: string): Promise<void> {
-  if (baseToken === poolBaseMint) return;
+  if (isPoolBaseMint(baseToken, poolBaseMint)) return;
   // Allow a symbol/alias that resolves to the same mint.
   const resolved = await solana.getToken(baseToken);
   if (resolved && resolved.address === poolBaseMint) return;
@@ -52,9 +54,12 @@ export async function executeSwap(
   const { wallet, isHardwareWallet } = await pumpswap.prepareWallet(walletAddress);
   const userPubkey = new PublicKey(walletAddress);
 
+  // Off by default. Requests that were not prefetched are made below, one by one.
+  const prefetched = await prefetchRequests(solana, pumpswap, poolKey, userPubkey, baseToken);
+
   // Fetch live on-chain pool state (reserves, mints, decimals, fee config) for
   // this user. swapSolanaState derives the user's base/quote token accounts.
-  const swapState = await pumpswap.onlineSdk.swapSolanaState(poolKey, userPubkey);
+  const swapState = prefetched.swapState ?? (await pumpswap.onlineSdk.swapSolanaState(poolKey, userPubkey));
   const baseMint = swapState.baseMint.toBase58();
   const baseDecimals = swapState.baseMintAccount.decimals;
 
@@ -82,14 +87,15 @@ export async function executeSwap(
   logger.info(`Executing ${amount} ${side} on PumpSwap pool ${poolAddress} (slippage ${slippagePct}%)`);
 
   // Priority fee (lamports/CU -> microLamports/CU), same conversion as raydium.
-  const priorityFeeInLamports = await solana.estimateGasPrice();
+  const priorityFeeInLamports = await (prefetched.priorityFee ?? solana.estimateGasPrice());
   const priorityFeePerCU = Math.floor(priorityFeeInLamports * 1e6);
   const computeBudgetIxs = [
     ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeePerCU }),
   ];
 
-  const { blockhash } = await solana.connection.getLatestBlockhash('confirmed');
+  const { blockhash, lastValidBlockHeight } = await (prefetched.latestBlockhash ??
+    solana.connection.getLatestBlockhash('confirmed'));
   const messageV0 = new TransactionMessage({
     payerKey: userPubkey,
     recentBlockhash: blockhash,
@@ -107,7 +113,10 @@ export async function executeSwap(
   // Simulate + send + confirm via the shared Solana chain class — identical
   // confirmation semantics and response shape to the raydium/AMM path.
   await solana.simulateWithErrorHandling(transaction);
-  const { confirmed, signature, txData } = await solana.sendAndConfirmRawTransaction(transaction);
+  const { confirmed, signature, txData } = await solana.sendAndConfirmRawTransaction(
+    transaction,
+    prefetched.reuseSignedHeight ? lastValidBlockHeight : undefined,
+  );
 
   // For balance-change extraction: SELL = base mint in, native SOL out. The SDK
   // closes the WSOL account so SOL lands natively — pass the WSOL mint
