@@ -62,7 +62,7 @@ describe('executionTimeline', () => {
   });
 
   it('writes start, send and end of a request without plain identities', async () => {
-    fs.writeFileSync(path.join(dir, 'salt'), Buffer.alloc(32, 1));
+    fs.writeFileSync(path.join(dir, 'salt'), new Uint8Array(32).fill(1));
     const { app } = await serve(load(dir), async () => 'sig');
     await app.inject({ method: 'POST', url: ROUTE, payload });
     await app.close();
@@ -74,7 +74,7 @@ describe('executionTimeline', () => {
   });
 
   it('keeps answering and rethrowing while the receiver is stuck, with a bounded queue', async () => {
-    fs.writeFileSync(path.join(dir, 'salt'), Buffer.alloc(32, 1));
+    fs.writeFileSync(path.join(dir, 'salt'), new Uint8Array(32).fill(1));
     const timeline = load(dir, true);
     timeline.LIMITS.queue = 8;
     const failure = Object.assign(new Error('boom'), { statusCode: 429 });
