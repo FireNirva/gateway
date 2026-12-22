@@ -14,6 +14,7 @@ import Fastify, { FastifyInstance } from 'fastify';
 
 // Routes
 import { ethereumRoutes } from './chains/ethereum/ethereum.routes';
+import { registerExecutionTimeline } from './chains/solana/executionTimeline';
 import { solanaRoutes } from './chains/solana/solana.routes';
 import { configRoutes } from './config/config.routes';
 import { register0xRoutes } from './connectors/0x/0x.routes';
@@ -179,6 +180,7 @@ const configureGatewayServer = () => {
     docsServer.withTypeProvider<TypeBoxTypeProvider>();
   }
 
+  registerExecutionTimeline(server);
   // Register rate limiting globally
   server.register(fastifyRateLimit, {
     max: 100, // maximum 100 requests

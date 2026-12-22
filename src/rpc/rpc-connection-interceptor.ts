@@ -6,6 +6,7 @@
 import { Connection } from '@solana/web3.js';
 import { providers } from 'ethers';
 
+import { timeSolanaConnection } from '../chains/solana/executionTimeline';
 import { logger } from '../services/logger';
 
 /**
@@ -67,7 +68,7 @@ function createRateLimitErrorMessage(rpcUrl: string, chainType: 'solana' | 'ethe
  * @returns Proxied Connection that throws errors with statusCode 429 on rate limits
  */
 export function createRateLimitAwareSolanaConnection(connection: Connection, rpcUrl: string): Connection {
-  return new Proxy(connection, {
+  const limited = new Proxy(connection, {
     get(target: Connection, prop: string | symbol): any {
       const value = target[prop as keyof Connection];
 
@@ -98,6 +99,7 @@ export function createRateLimitAwareSolanaConnection(connection: Connection, rpc
       };
     },
   });
+  return timeSolanaConnection(limited);
 }
 
 /**
