@@ -67,7 +67,10 @@ describe('executionTimeline', () => {
     await app.inject({ method: 'POST', url: ROUTE, payload });
     await app.close();
     const text = fs.readFileSync(path.join(dir, fs.readdirSync(dir).find((f) => f.endsWith('.jsonl'))!), 'utf8');
-    const rows = text.trim().split('\n').map((line) => JSON.parse(line));
+    const rows = text
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line));
     expect(rows.map((r) => r.t)).toEqual(['open', 'req', 'body', 'send', 'fn', 'end', 'close']);
     expect(rows.map((r) => r.q)).toEqual([0, 1, 2, 3, 4, 5, 6]);
     expect(text).not.toMatch(/"mint"\s*:\s*"mint"|"sig":"sig"/);

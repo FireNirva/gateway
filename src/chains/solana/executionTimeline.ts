@@ -16,6 +16,7 @@ import { AsyncLocalStorage } from 'async_hooks';
 import { ChildProcess, spawn } from 'child_process';
 import { createHmac, randomBytes } from 'crypto';
 import * as fs from 'fs';
+import * as http from 'http';
 import * as path from 'path';
 
 import { Connection } from '@solana/web3.js';
@@ -275,9 +276,19 @@ function watchWire(rec: Recorder): void {
   on('undici:request:create', ({ request }) => begin(request, (scope) => scope.fn ?? 'other'));
   on('undici:request:headers', ({ request, response }) => end(request, response.statusCode));
   on('undici:request:error', ({ request }) => end(request, 0));
-  on('http.client.request.start', ({ request }) =>
-    begin(request, () => name(JUPITER, String(request.path).split('?', 1)[0].split('/').pop()!)),
-  );
+  const beginHttp = (request: any) => {
+    if (wires.has(request)) return;
+    begin(request, () => name(JUPITER, String(request.path).split('?', 1)[0].split('/').pop()!));
+  };
+  // Node 20 要等字节写进套接字之后才发布 http.client.request.start，对端可能已经收到，量出来会偏短。
+  // 所以起点取请求交给连接池的那一刻；不经连接池的才退回用这个通道。
+  const pool = http.Agent.prototype as any;
+  const { addRequest } = pool;
+  pool.addRequest = function (request: any, ...rest: any[]) {
+    rec.guard(() => beginHttp(request));
+    return addRequest.call(this, request, ...rest);
+  };
+  on('http.client.request.start', ({ request }) => beginHttp(request));
   on('http.client.response.finish', ({ request, response }) => end(request, response.statusCode));
 }
 
