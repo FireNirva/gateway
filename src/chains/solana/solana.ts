@@ -1510,13 +1510,8 @@ export class Solana {
     return modifiedTx;
   }
 
-  /**
-   * @param signedLastValidBlockHeight Optional expiry height of the blockhash the transaction was
-   *   signed with. Without it a fresh blockhash is fetched before sending, only for its height.
-   */
   async sendAndConfirmRawTransaction(
     transaction: VersionedTransaction | Transaction,
-    signedLastValidBlockHeight?: number,
   ): Promise<{ confirmed: boolean; signature: string; txData: any }> {
     // Convert Transaction to VersionedTransaction if necessary
     if (!(transaction instanceof VersionedTransaction)) {
@@ -1527,12 +1522,12 @@ export class Solana {
 
       // Get serialized transaction bytes
       const serializedTx = transaction.serialize();
-      return this._sendAndConfirmRawTransaction(serializedTx, signedLastValidBlockHeight);
+      return this._sendAndConfirmRawTransaction(serializedTx);
     }
 
     // For VersionedTransaction, serialize directly
     const serializedTx = transaction.serialize();
-    return this._sendAndConfirmRawTransaction(serializedTx, signedLastValidBlockHeight);
+    return this._sendAndConfirmRawTransaction(serializedTx);
   }
 
   /**
@@ -1672,10 +1667,8 @@ export class Solana {
    */
   private async _sendAndConfirmRawTransaction(
     serializedTx: Buffer | Uint8Array,
-    signedLastValidBlockHeight?: number,
   ): Promise<{ confirmed: boolean; signature: string; txData: any }> {
-    const lastValidBlockHeight =
-      signedLastValidBlockHeight ?? (await this.connection.getLatestBlockhash('confirmed')).lastValidBlockHeight;
+    const { lastValidBlockHeight } = await this.connection.getLatestBlockhash('confirmed');
 
     let signature: string | null = null;
 

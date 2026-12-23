@@ -94,8 +94,7 @@ export async function executeSwap(
     ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeePerCU }),
   ];
 
-  const { blockhash, lastValidBlockHeight } = await (prefetched.latestBlockhash ??
-    solana.connection.getLatestBlockhash('confirmed'));
+  const { blockhash } = await (prefetched.latestBlockhash ?? solana.connection.getLatestBlockhash('confirmed'));
   const messageV0 = new TransactionMessage({
     payerKey: userPubkey,
     recentBlockhash: blockhash,
@@ -113,10 +112,7 @@ export async function executeSwap(
   // Simulate + send + confirm via the shared Solana chain class — identical
   // confirmation semantics and response shape to the raydium/AMM path.
   await solana.simulateWithErrorHandling(transaction);
-  const { confirmed, signature, txData } = await solana.sendAndConfirmRawTransaction(
-    transaction,
-    prefetched.reuseSignedHeight ? lastValidBlockHeight : undefined,
-  );
+  const { confirmed, signature, txData } = await solana.sendAndConfirmRawTransaction(transaction);
 
   // For balance-change extraction: SELL = base mint in, native SOL out. The SDK
   // closes the WSOL account so SOL lands natively — pass the WSOL mint

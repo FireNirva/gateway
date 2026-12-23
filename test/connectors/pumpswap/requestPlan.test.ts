@@ -27,7 +27,7 @@ jest.mock('../../../src/services/logger', () => ({
 }));
 
 const PLAN_ENV = 'GATEWAY_PUMPSWAP_REQUEST_PLAN';
-const PLANS = ['merged-read', 'parallel', 'single-blockhash'];
+const PLANS = ['merged-read', 'parallel'];
 const READ = 'getMultipleAccountsInfo';
 const HASH = 'getLatestBlockhash';
 
@@ -122,7 +122,7 @@ describe('PumpSwap request plan', () => {
   let accounts: Awaited<ReturnType<typeof poolAccounts>>;
   let requests: string[];
   let fail: Record<string, Error>;
-  let sent: { message: string; height?: number }[];
+  let sent: { message: string; otherArguments: unknown[] }[];
 
   const request = async <T>(name: string, value: () => T): Promise<T> => {
     requests.push(name);
@@ -144,8 +144,8 @@ describe('PumpSwap request plan', () => {
       estimateGasPrice: async () => 0.1,
       getToken: async () => null,
       simulateWithErrorHandling: () => request('simulate', () => undefined),
-      sendAndConfirmRawTransaction: async (tx: VersionedTransaction, height?: number) => {
-        sent.push({ message: Array.from(tx.message.serialize()).join(), height });
+      sendAndConfirmRawTransaction: async (tx: VersionedTransaction, ...otherArguments: unknown[]) => {
+        sent.push({ message: Array.from(tx.message.serialize()).join(), otherArguments });
         return { confirmed: true, signature: 'signature', txData: {} };
       },
       handleConfirmation: async () => ({ signature: 'signature', status: 1 }),
@@ -176,6 +176,8 @@ describe('PumpSwap request plan', () => {
     return executeSwap('mainnet-beta', user.toBase58(), baseToken.toBase58(), 'SOL', amount, side, pool.toBase58(), 2);
   };
 
+  // The shared send function gets the transaction and nothing else. A plan that also handed it the signed
+  // expiry height skipped the last blockhash request, and an order whose node had failed was sent anyway.
   it.each([
     ['SPL Token', TOKEN_PROGRAM_ID],
     ['Token-2022', TOKEN_2022_PROGRAM_ID],
@@ -184,12 +186,12 @@ describe('PumpSwap request plan', () => {
     for (const side of ['BUY', 'SELL'] as const) {
       await swap(undefined, side);
       const baseline = sent;
-      expect(baseline).toEqual([{ message: expect.any(String), height: undefined }]);
-      for (const plan of [undefined, '', 'Parallel', ...PLANS]) {
+      expect(baseline).toEqual([{ message: expect.any(String), otherArguments: [] }]);
+      for (const plan of [undefined, '', 'Parallel', 'single-blockhash', ...PLANS]) {
         await swap(plan, side);
         const reduced = PLANS.includes(plan);
         expect(requests).toEqual([...(reduced ? [READ] : [READ, READ, READ]), HASH, 'simulate']);
-        expect(sent).toEqual([{ ...baseline[0], height: plan === 'single-blockhash' ? 1000 : undefined }]);
+        expect(sent).toEqual(baseline);
       }
     }
   });

@@ -19,15 +19,14 @@ import { PumpSwap } from '../pumpswap';
  * RPC round trips one after another before the transaction is first sent. Set
  * GATEWAY_PUMPSWAP_REQUEST_PLAN and restart to use fewer:
  *
- *   merged-read       one account read instead of three                  4 round trips
- *   parallel          + priority fee and blockhash next to that read    3 round trips
- *   single-blockhash  + expiry height taken from the signed blockhash   2 round trips
+ *   merged-read   one account read instead of three                 4 round trips
+ *   parallel      + priority fee and blockhash next to that read    3 round trips
  *
  * Unset, empty or any other value keeps the baseline. No plan caches anything
- * between orders, changes the transaction, or skips the simulation.
+ * between orders, changes the transaction, or touches anything from the simulation on.
  */
 const PLAN_ENV = 'GATEWAY_PUMPSWAP_REQUEST_PLAN';
-const REDUCED_PLANS = ['merged-read', 'parallel', 'single-blockhash'] as const;
+const REDUCED_PLANS = ['merged-read', 'parallel'] as const;
 
 export type RequestPlan = 'baseline' | (typeof REDUCED_PLANS)[number];
 
@@ -36,8 +35,6 @@ export interface PrefetchedRequests {
   swapState?: SwapSolanaState;
   priorityFee?: Promise<number>;
   latestBlockhash?: Promise<BlockhashWithExpiryBlockHeight>;
-  /** Watch the expiry height of the blockhash that was signed instead of fetching a second one. */
-  reuseSignedHeight?: boolean;
 }
 
 /** An order may only trade a pool whose base mint is the requested token. */
@@ -158,7 +155,7 @@ export async function prefetchRequests(
   }
 
   const stateRead = readSwapState(solana, pumpswap, poolKey, user, baseToken, mint);
-  const prefetched: PrefetchedRequests = { reuseSignedHeight: plan === 'single-blockhash' };
+  const prefetched: PrefetchedRequests = {};
   if (plan !== 'merged-read') {
     prefetched.priorityFee = solana.estimateGasPrice();
     prefetched.latestBlockhash = solana.connection.getLatestBlockhash('confirmed');
@@ -167,7 +164,13 @@ export async function prefetchRequests(
     prefetched.latestBlockhash.catch(() => undefined);
   }
 
-  const state = await stateRead;
+  let state: SwapSolanaState | string;
+  try {
+    state = await stateRead;
+  } catch (e) {
+    logger.warn(`PumpSwap request plan: ${plan} (account read failed)`);
+    throw e;
+  }
   if (typeof state === 'string') {
     logger.warn(`PumpSwap request plan: baseline (${plan} fell back: ${state})`);
     return {};
