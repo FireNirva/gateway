@@ -92,19 +92,29 @@ describe('Solana.handleConfirmation on a landed swap', () => {
   const other = receipt(240000000, sold);
   other.transaction.signatures = ['4'.repeat(88)];
   // One of the two accounts is ours, but the node does not say so: 1000 only moved from it to our new account
-  const noOwner = receipt(
-    -RENT,
-    [
-      [1, 1000, 0],
-      [2, undefined, 1000],
-    ],
-    { 2: [0, RENT] },
-  );
-  [noOwner.meta.preTokenBalances[0], noOwner.meta.postTokenBalances[0]].forEach((row) => delete row.owner);
+  const movedFromAccountOf = (owner: string | undefined) => {
+    const moved = receipt(
+      -RENT,
+      [
+        [1, 1000, 0],
+        [2, undefined, 1000],
+      ],
+      { 2: [0, RENT] },
+    );
+    [moved.meta.preTokenBalances[0], moved.meta.postTokenBalances[0]].forEach((row) => (row.owner = owner));
+    return moved;
+  };
   // Only the fee was paid, but the balances are above 2^53 and lose their last digits when the reply is parsed
   const rounded = receipt(0, sold);
   rounded.meta.preBalances[0] = Number('9007199254740993');
   rounded.meta.postBalances[0] = Number('9007199254735993');
+  // The first account paid the fee and is not ours; our wallet comes last, lost the tokens and received nothing
+  const otherPaysFee = receipt(0, sold);
+  otherPaysFee.transaction.message.accountKeys = [9, 11, 12, 1].map((byte) => ({ pubkey: key(byte) }));
+  otherPaysFee.meta.preBalances.push(7e9);
+  otherPaysFee.meta.postBalances.push(7e9);
+  // Only the rent of the closed account came back, but the node says that account never held any
+  const rentHidden = receipt(RENT, [[1, 1000, undefined]], { 1: [0, 0] });
   const failedWithoutFee = receipt(0, [[1, 1000, 1000]]);
   failedWithoutFee.meta.err = { InstructionError: [3, { Custom: 6001 }] };
   delete failedWithoutFee.meta.fee;
@@ -123,7 +133,10 @@ describe('Solana.handleConfirmation on a landed swap', () => {
     ['the receipt has no error field', 'SELL', () => withoutError],
     ['the receipt failed but has no fee', 'SELL', () => failedWithoutFee],
     ['the node left out a token balance', 'SELL', () => receipt(240000000, [[1, 1000, undefined]])],
-    ['a token row does not say whose it is', 'BUY', () => noOwner],
+    ['a token row does not say whose it is', 'BUY', () => movedFromAccountOf(undefined)],
+    ['the owner of a token row is not an address', 'BUY', () => movedFromAccountOf(' ')],
+    ['somebody else paid the fee and we received nothing', 'SELL', () => otherPaysFee],
+    ['a closed account is said to have held no lamports', 'SELL', () => rentHidden],
     ['the lamports are too large to be exact', 'SELL', () => rounded],
     [
       'tokens only moved between our own accounts',

@@ -2059,50 +2059,70 @@ export class Solana {
     const unreadable = (field: string): never => {
       throw new Error(`no usable ${field}`);
     };
+    const listOf = (value: any, field: string): any[] => (Array.isArray(value) ? value : unreadable(field));
+    // PublicKey throws on a string that is not a base58 address of 32 bytes
+    const addressOf = (value: any): string =>
+      typeof value === 'string' ? new PublicKey(value).toBase58() : unreadable('address');
     // Above 2^53 JSON parsing has already rounded the number, and a rounded balance can show income that is not there
     const lamportsOf = (value: any): bigint =>
       Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : unreadable('lamport value');
     const { meta, transaction } = receipt;
+    const lamportsAt = (side: 'preBalances' | 'postBalances', index: number): bigint =>
+      lamportsOf(listOf(meta[side], side)[index]);
 
     // Before the error field: an error on another transaction's receipt says nothing about ours.
-    if (transaction.signatures[0] !== signature) return unclear('receipt belongs to another transaction');
-    if (typeof meta.err !== 'object' && typeof meta.err !== 'string') return unclear('receipt has no error field');
+    const signatures = listOf(transaction.signatures, 'signatures');
+    if (signatures[0] !== signature) return unclear('receipt belongs to another transaction');
+    // An error is a name or { name: details }. Anything else, null aside, does not say whether the transaction failed
+    if (meta.err !== null && (Array.isArray(meta.err) || Object.keys(meta.err ?? '').length === 0))
+      return unclear('receipt has no usable error field');
 
     const feeLamports = lamportsOf(meta.fee);
     const fee = this.getFee(receipt);
     if (meta.err !== null) return { kind: 'failed', fee };
 
-    const wallet = new PublicKey(walletAddress);
-    const walletIndex = transaction.message.accountKeys.findIndex((key: any) => key.pubkey.equals(wallet));
+    const accounts = listOf(transaction.message.accountKeys, 'account keys').map((key) => key.pubkey.toBase58());
+    if (new Set(accounts).size !== accounts.length) unreadable('account keys');
+    const walletIndex = accounts.indexOf(walletAddress);
     if (walletIndex === -1) return unclear('wallet is not in the transaction accounts');
 
     // `raw` is exact and decides whether something moved; `change` is reported.
     // One token over all of the wallet's accounts.
     const readToken = (mint: string) => {
-      const byAccount = (rows: any[]) => {
-        // A row that does not say which token or whose account it is may be one of ours
-        if (rows.some((row) => !row.mint || (row.mint === mint && !row.owner))) unreadable('token row');
-        const ours = rows.filter((row) => row.mint === mint && row.owner === walletAddress);
-        const indexes = ours.map((row) => row.accountIndex);
-        if (!indexes.every(Number.isSafeInteger) || new Set(indexes).size !== ours.length) unreadable('token row');
-        return new Map<number, any>(ours.map((row) => [row.accountIndex, row.uiTokenAmount]));
+      const byAccount = (rows: any) => {
+        const seen = new Set<number>();
+        const ours = new Map<number, any>();
+        for (const { accountIndex: index, mint: rowMint, owner, uiTokenAmount } of listOf(rows, 'token rows')) {
+          if (!Number.isInteger(index) || !(index in accounts) || seen.has(index)) unreadable('token row');
+          seen.add(index);
+          // A row is left out only once it is known to be another token or somebody else's account
+          if (addressOf(rowMint) === mint && addressOf(owner) === walletAddress) ours.set(index, uiTokenAmount);
+        }
+        return ours;
       };
       const rawOf = ({ amount }: any): bigint =>
-        typeof amount === 'string' && /^\d+$/.test(amount) ? BigInt(amount) : unreadable('token amount');
-      // Nodes send uiAmount null for an empty account
-      const uiOf = (amount: any) => amount.uiAmount ?? Number(amount.amount) / 10 ** amount.decimals;
+        typeof amount === 'string' && /^\d+$/.test(amount) && BigInt(amount) < 2n ** 64n
+          ? BigInt(amount)
+          : unreadable('token amount');
+      const uiOf = ({ amount, uiAmount, decimals }: any): number => {
+        if (typeof uiAmount === 'number' && uiAmount >= 0) return uiAmount;
+        // Nodes send uiAmount null for an empty account
+        const canDerive = (uiAmount ?? null) === null && Number.isInteger(decimals) && decimals >= 0;
+        return canDerive ? Number(amount) / 10 ** decimals : unreadable('token amount');
+      };
       const none = { amount: '0', uiAmount: 0 };
 
       const before = byAccount(meta.preTokenBalances);
       const after = byAccount(meta.postTokenBalances);
       const token = { raw: 0n, change: 0, refundedRent: 0n, rowMissing: false };
       for (const index of new Set([...before.keys(), ...after.keys()])) {
-        // A row on one side only is a created or closed account if that account held no lamports on the other side.
-        // Otherwise the node left the row out, and its balance is unknown rather than zero.
-        if (!before.has(index) && lamportsOf(meta.preBalances[index]) !== 0n) token.rowMissing = true;
-        if (!after.has(index)) {
-          if (lamportsOf(meta.postBalances[index]) !== 0n) token.rowMissing = true;
-          token.refundedRent += lamportsOf(meta.preBalances[index]);
+        // A row on one side only is an account that was created or closed: it holds lamports on the side that has the
+        // row and none on the other. Otherwise the node left the row out, and its balance is unknown rather than zero.
+        if (!before.has(index) || !after.has(index)) {
+          const preLamports = lamportsAt('preBalances', index);
+          const postLamports = lamportsAt('postBalances', index);
+          if (before.has(index) !== preLamports > 0n || after.has(index) !== postLamports > 0n) token.rowMissing = true;
+          if (!after.has(index)) token.refundedRent += preLamports;
         }
         const from = before.has(index) ? before.get(index) : none;
         const to = after.has(index) ? after.get(index) : none;
@@ -2112,17 +2132,19 @@ export class Solana {
       }
       return Number.isFinite(token.change) ? token : unreadable('token amount');
     };
-    // SOL is the wallet's own lamport change, so the network fee is already deducted from what is reported; whether SOL
-    // moved is judged without the fee. Rent that came back from closing the sold token's account is not proceeds.
+    // SOL is the wallet's own lamport change, so a network fee it paid is already deducted from what is reported; whether
+    // SOL moved is judged without that fee. The first account pays the fee: if that is somebody else, there is nothing to
+    // add back. Rent that came back from closing the sold token's account is not proceeds.
     const readSol = (refundedRent: bigint) => {
-      const net = lamportsOf(meta.postBalances[walletIndex]) - lamportsOf(meta.preBalances[walletIndex]) - refundedRent;
-      return { raw: net + feeLamports, change: Number(net) * LAMPORT_TO_SOL, refundedRent: 0n, rowMissing: false };
+      const net = lamportsAt('postBalances', walletIndex) - lamportsAt('preBalances', walletIndex) - refundedRent;
+      const paidFee = walletIndex === 0 ? feeLamports : 0n;
+      return { raw: net + paidFee, change: Number(net) * LAMPORT_TO_SOL, refundedRent: 0n, rowMissing: false };
     };
 
     const nativeMint = NATIVE_MINT.toBase58();
     const input = tokenIn === nativeMint ? readSol(0n) : readToken(tokenIn);
     const output = tokenOut === nativeMint ? readSol(input.refundedRent) : readToken(tokenOut);
-    if (input.rowMissing || output.rowMissing) return unclear('a token balance of the wallet is missing');
+    if (input.rowMissing || output.rowMissing) return unclear('token rows and account balances do not match');
     if (input.raw >= 0n) return unclear('the input token did not leave the wallet');
     if (output.raw <= 0n) return unclear('the output token did not reach the wallet');
 
