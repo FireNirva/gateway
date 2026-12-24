@@ -26,6 +26,16 @@ jest.mock('../../../src/services/logger', () => ({
   redactUrl: (url: string) => url,
 }));
 
+// The reads of an order go to the fake connection below. When they are retried is tested with ReadRetryBudget itself.
+const mockStopRetries = jest.fn();
+jest.mock('../../../src/chains/solana/readRetryBudget', () => ({
+  ReadRetryBudget: class {
+    acceptAccounts = () => undefined;
+    close = () => mockStopRetries();
+    constructor(readonly connection: unknown) {}
+  },
+}));
+
 const PLAN_ENV = 'GATEWAY_PUMPSWAP_REQUEST_PLAN';
 const PLANS = ['merged-read', 'parallel'];
 const READ = 'getMultipleAccountsInfo';
@@ -168,11 +178,15 @@ describe('PumpSwap request plan', () => {
     jest.restoreAllMocks();
   });
 
-  const swap = (plan: string | undefined, side: 'BUY' | 'SELL', baseToken = mint) => {
+  const swap = (
+    plan: string | undefined,
+    side: 'BUY' | 'SELL',
+    baseToken = mint,
+    amount = side === 'BUY' ? 0.19 : 1000,
+  ) => {
     if (plan === undefined) delete process.env[PLAN_ENV];
     else process.env[PLAN_ENV] = plan;
     [requests, sent] = [[], []];
-    const amount = side === 'BUY' ? 0.19 : 1000;
     return executeSwap('mainnet-beta', user.toBase58(), baseToken.toBase58(), 'SOL', amount, side, pool.toBase58(), 2);
   };
 
@@ -223,5 +237,21 @@ describe('PumpSwap request plan', () => {
     await swap(undefined, 'SELL');
     expect(second).not.toBe(first);
     expect(second).toBe(sent[0].message);
+  });
+
+  // An order can still fail between its account read and its blockhash. A blockhash waiting
+  // to be retried then went on asking the rate-limited node after the order was answered.
+  it('stops the retries of its reads when the order is over, sent or not', async () => {
+    const stopsAfter = async (order: Promise<unknown>) => {
+      mockStopRetries.mockClear();
+      await order.catch(() => undefined);
+      return mockStopRetries.mock.calls.length > 0;
+    };
+    expect(await stopsAfter(swap('parallel', 'SELL'))).toBe(true);
+    expect(await stopsAfter(swap('parallel', 'SELL', mint, 1e-12))).toBe(true);
+    expect(requests).toEqual([READ, HASH]);
+    expect(await stopsAfter(swap('parallel', 'SELL', otherMint))).toBe(true);
+    fail = { [READ]: new Error('socket hang up') };
+    expect(await stopsAfter(swap('parallel', 'SELL'))).toBe(true);
   });
 });

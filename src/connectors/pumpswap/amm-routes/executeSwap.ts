@@ -57,82 +57,94 @@ export async function executeSwap(
   // Off by default. Requests that were not prefetched are made below, one by one.
   const prefetched = await prefetchRequests(solana, pumpswap, poolKey, userPubkey, baseToken);
 
-  // Fetch live on-chain pool state (reserves, mints, decimals, fee config) for
-  // this user. swapSolanaState derives the user's base/quote token accounts.
-  const swapState = prefetched.swapState ?? (await pumpswap.onlineSdk.swapSolanaState(poolKey, userPubkey));
-  const baseMint = swapState.baseMint.toBase58();
-  const baseDecimals = swapState.baseMintAccount.decimals;
+  try {
+    // Fetch live on-chain pool state (reserves, mints, decimals, fee config) for
+    // this user. swapSolanaState derives the user's base/quote token accounts.
+    const swapState = prefetched.swapState ?? (await pumpswap.onlineSdk.swapSolanaState(poolKey, userPubkey));
+    const baseMint = swapState.baseMint.toBase58();
+    const baseDecimals = swapState.baseMintAccount.decimals;
 
-  await assertBaseMatchesPool(solana, baseToken, baseMint);
+    await assertBaseMatchesPool(solana, baseToken, baseMint);
 
-  // Build the swap instructions via the SDK (includes WSOL wrap/unwrap so the
-  // user receives native SOL on SELL). slippagePct is a percent (10 = 10%).
-  let instructions;
-  if (side === 'SELL') {
-    // Sell exact base (the meme token) for SOL.
-    const baseBN = new BN(new Decimal(amount).mul(new Decimal(10).pow(baseDecimals)).toFixed(0));
-    if (baseBN.lten(0)) {
-      throw httpErrors.badRequest('SELL amount resolves to zero base units');
+    // Build the swap instructions via the SDK (includes WSOL wrap/unwrap so the
+    // user receives native SOL on SELL). slippagePct is a percent (10 = 10%).
+    let instructions;
+    if (side === 'SELL') {
+      // Sell exact base (the meme token) for SOL.
+      const baseBN = new BN(new Decimal(amount).mul(new Decimal(10).pow(baseDecimals)).toFixed(0));
+      if (baseBN.lten(0)) {
+        throw httpErrors.badRequest('SELL amount resolves to zero base units');
+      }
+      instructions = await pumpswap.offlineSdk.sellBaseInput(swapState, baseBN, slippagePct);
+    } else {
+      // Buy base by spending exact SOL (quote is WSOL, 9 decimals).
+      const quoteBN = new BN(new Decimal(amount).mul(new Decimal(10).pow(9)).toFixed(0));
+      if (quoteBN.lten(0)) {
+        throw httpErrors.badRequest('BUY amount resolves to zero quote lamports');
+      }
+      instructions = await pumpswap.offlineSdk.buyQuoteInput(swapState, quoteBN, slippagePct);
     }
-    instructions = await pumpswap.offlineSdk.sellBaseInput(swapState, baseBN, slippagePct);
-  } else {
-    // Buy base by spending exact SOL (quote is WSOL, 9 decimals).
-    const quoteBN = new BN(new Decimal(amount).mul(new Decimal(10).pow(9)).toFixed(0));
-    if (quoteBN.lten(0)) {
-      throw httpErrors.badRequest('BUY amount resolves to zero quote lamports');
-    }
-    instructions = await pumpswap.offlineSdk.buyQuoteInput(swapState, quoteBN, slippagePct);
-  }
 
-  logger.info(`Executing ${amount} ${side} on PumpSwap pool ${poolAddress} (slippage ${slippagePct}%)`);
+    logger.info(`Executing ${amount} ${side} on PumpSwap pool ${poolAddress} (slippage ${slippagePct}%)`);
 
-  // Priority fee (lamports/CU -> microLamports/CU), same conversion as raydium.
-  const priorityFeeInLamports = await (prefetched.priorityFee ?? solana.estimateGasPrice());
-  const priorityFeePerCU = Math.floor(priorityFeeInLamports * 1e6);
-  const computeBudgetIxs = [
-    ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
-    ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeePerCU }),
-  ];
+    // Priority fee (lamports/CU -> microLamports/CU), same conversion as raydium.
+    const priorityFeeInLamports = await (prefetched.priorityFee ?? solana.estimateGasPrice());
+    const priorityFeePerCU = Math.floor(priorityFeeInLamports * 1e6);
+    const computeBudgetIxs = [
+      ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNITS }),
+      ComputeBudgetProgram.setComputeUnitPrice({ microLamports: priorityFeePerCU }),
+    ];
 
-  const { blockhash } = await (prefetched.latestBlockhash ?? solana.connection.getLatestBlockhash('confirmed'));
-  const messageV0 = new TransactionMessage({
-    payerKey: userPubkey,
-    recentBlockhash: blockhash,
-    instructions: [...computeBudgetIxs, ...instructions],
-  }).compileToV0Message();
-  let transaction = new VersionedTransaction(messageV0);
+    const { blockhash } = await (prefetched.latestBlockhash ?? solana.connection.getLatestBlockhash('confirmed'));
+    const messageV0 = new TransactionMessage({
+      payerKey: userPubkey,
+      recentBlockhash: blockhash,
+      instructions: [...computeBudgetIxs, ...instructions],
+    }).compileToV0Message();
+    let transaction = new VersionedTransaction(messageV0);
 
-  transaction = (await pumpswap.signTransaction(
-    transaction,
-    walletAddress,
-    isHardwareWallet,
-    wallet,
-  )) as VersionedTransaction;
+    transaction = (await pumpswap.signTransaction(
+      transaction,
+      walletAddress,
+      isHardwareWallet,
+      wallet,
+    )) as VersionedTransaction;
 
-  // Simulate + send + confirm via the shared Solana chain class — identical
-  // confirmation semantics and response shape to the raydium/AMM path.
-  await solana.simulateWithErrorHandling(transaction);
-  const { confirmed, signature, txData } = await solana.sendAndConfirmRawTransaction(transaction);
+    // Simulate + send + confirm via the shared Solana chain class — identical
+    // confirmation semantics and response shape to the raydium/AMM path.
+    await solana.simulateWithErrorHandling(transaction);
+    const { confirmed, signature, txData } = await solana.sendAndConfirmRawTransaction(transaction);
 
-  // For balance-change extraction: SELL = base mint in, native SOL out. The SDK
-  // closes the WSOL account so SOL lands natively — pass the WSOL mint
-  // (SOL_NATIVE_MINT), NOT the literal symbol "SOL". extractBalanceChangesAndFee
-  // (solana.ts) routes to the native-lamport-delta path ONLY when the token ===
-  // the WSOL mint string; the literal "SOL" falls into the SPL branch, finds no
-  // such mint, and returns 0 → amountOut=0 on every confirmed sell (which the bot
-  // would mis-read as a failed sell and retry into a drained wallet). The proven
-  // raydium/jupiter connectors all pass the resolved WSOL mint here. BUY is the mirror.
-  const tokenIn = side === 'SELL' ? baseMint : SOL_NATIVE_MINT;
-  const tokenOut = side === 'SELL' ? SOL_NATIVE_MINT : baseMint;
-  const result = await solana.handleConfirmation(signature, confirmed, txData, tokenIn, tokenOut, walletAddress, side);
-
-  if (result.status === 1) {
-    logger.info(
-      `PumpSwap ${side} confirmed: ${result.data?.amountIn} in -> ${result.data?.amountOut} out (sig ${signature})`,
+    // For balance-change extraction: SELL = base mint in, native SOL out. The SDK
+    // closes the WSOL account so SOL lands natively — pass the WSOL mint
+    // (SOL_NATIVE_MINT), NOT the literal symbol "SOL". extractBalanceChangesAndFee
+    // (solana.ts) routes to the native-lamport-delta path ONLY when the token ===
+    // the WSOL mint string; the literal "SOL" falls into the SPL branch, finds no
+    // such mint, and returns 0 → amountOut=0 on every confirmed sell (which the bot
+    // would mis-read as a failed sell and retry into a drained wallet). The proven
+    // raydium/jupiter connectors all pass the resolved WSOL mint here. BUY is the mirror.
+    const tokenIn = side === 'SELL' ? baseMint : SOL_NATIVE_MINT;
+    const tokenOut = side === 'SELL' ? SOL_NATIVE_MINT : baseMint;
+    const result = await solana.handleConfirmation(
+      signature,
+      confirmed,
+      txData,
+      tokenIn,
+      tokenOut,
+      walletAddress,
+      side,
     );
-  }
 
-  return result as ExecuteSwapResponseType;
+    if (result.status === 1) {
+      logger.info(
+        `PumpSwap ${side} confirmed: ${result.data?.amountIn} in -> ${result.data?.amountOut} out (sig ${signature})`,
+      );
+    }
+
+    return result as ExecuteSwapResponseType;
+  } finally {
+    prefetched.stopRetries?.();
+  }
 }
 
 export const executeSwapRoute: FastifyPluginAsync = async (fastify) => {

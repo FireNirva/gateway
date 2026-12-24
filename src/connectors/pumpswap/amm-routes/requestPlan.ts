@@ -7,9 +7,10 @@ import {
   TOKEN_2022_PROGRAM_ID,
   TOKEN_PROGRAM_ID,
 } from '@solana/spl-token';
-import { BlockhashWithExpiryBlockHeight, PublicKey } from '@solana/web3.js';
+import { BlockhashWithExpiryBlockHeight, Connection, PublicKey } from '@solana/web3.js';
 import BN from 'bn.js';
 
+import { ReadRetryBudget } from '../../../chains/solana/readRetryBudget';
 import { Solana } from '../../../chains/solana/solana';
 import { logger } from '../../../services/logger';
 import { PumpSwap } from '../pumpswap';
@@ -24,6 +25,8 @@ import { PumpSwap } from '../pumpswap';
  *
  * Unset, empty or any other value keeps the baseline. No plan caches anything
  * between orders, changes the transaction, or touches anything from the simulation on.
+ * Under parallel, the account read and the blockhash share one set of rate-limit
+ * retries per order (ReadRetryBudget); every other request keeps those of web3.js.
  */
 const PLAN_ENV = 'GATEWAY_PUMPSWAP_REQUEST_PLAN';
 const REDUCED_PLANS = ['merged-read', 'parallel'] as const;
@@ -35,6 +38,8 @@ export interface PrefetchedRequests {
   swapState?: SwapSolanaState;
   priorityFee?: Promise<number>;
   latestBlockhash?: Promise<BlockhashWithExpiryBlockHeight>;
+  /** Call once the order is over, whatever its outcome: a prefetch may still be waiting to retry. */
+  stopRetries?: () => void;
 }
 
 /** An order may only trade a pool whose base mint is the requested token. */
@@ -65,7 +70,7 @@ function parsePublicKey(value: string): PublicKey | null {
  * the result could differ from the SDK's own three reads. A failed read throws.
  */
 async function readSwapState(
-  solana: Solana,
+  connection: Connection,
   pumpswap: PumpSwap,
   poolKey: PublicKey,
   user: PublicKey,
@@ -79,7 +84,7 @@ async function readSwapState(
   const userBases = programs.map((program) => getAssociatedTokenAddressSync(mint, user, true, program));
 
   const [globalConfigInfo, feeConfigInfo, poolInfo, mintInfo, wsolInfo, quoteVaultInfo, userQuoteInfo, ...tokenInfos] =
-    await solana.connection.getMultipleAccountsInfo([
+    await connection.getMultipleAccountsInfo([
       GLOBAL_CONFIG_PDA,
       PUMP_AMM_FEE_CONFIG_PDA,
       poolKey,
@@ -154,11 +159,13 @@ export async function prefetchRequests(
     return {};
   }
 
-  const stateRead = readSwapState(solana, pumpswap, poolKey, user, baseToken, mint);
+  const reads = plan === 'merged-read' ? null : new ReadRetryBudget(solana.connection);
+  const stateRead = readSwapState((reads ?? solana).connection, pumpswap, poolKey, user, baseToken, mint);
   const prefetched: PrefetchedRequests = {};
-  if (plan !== 'merged-read') {
+  if (reads) {
     prefetched.priorityFee = solana.estimateGasPrice();
-    prefetched.latestBlockhash = solana.connection.getLatestBlockhash('confirmed');
+    prefetched.latestBlockhash = reads.connection.getLatestBlockhash('confirmed');
+    prefetched.stopRetries = () => reads.close();
     // The caller awaits these in baseline order and may stop at an earlier failure.
     prefetched.priorityFee.catch(() => undefined);
     prefetched.latestBlockhash.catch(() => undefined);
@@ -168,13 +175,16 @@ export async function prefetchRequests(
   try {
     state = await stateRead;
   } catch (e) {
+    reads?.close();
     logger.warn(`PumpSwap request plan: ${plan} (account read failed)`);
     throw e;
   }
   if (typeof state === 'string') {
+    reads?.close();
     logger.warn(`PumpSwap request plan: baseline (${plan} fell back: ${state})`);
     return {};
   }
+  reads?.acceptAccounts();
   logger.info(`PumpSwap request plan: ${plan}`);
   return { ...prefetched, swapState: state };
 }
