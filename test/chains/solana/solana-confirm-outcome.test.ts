@@ -91,6 +91,23 @@ describe('Solana.handleConfirmation on a landed swap', () => {
   delete withoutError.meta.err;
   const other = receipt(240000000, sold);
   other.transaction.signatures = ['4'.repeat(88)];
+  // One of the two accounts is ours, but the node does not say so: 1000 only moved from it to our new account
+  const noOwner = receipt(
+    -RENT,
+    [
+      [1, 1000, 0],
+      [2, undefined, 1000],
+    ],
+    { 2: [0, RENT] },
+  );
+  [noOwner.meta.preTokenBalances[0], noOwner.meta.postTokenBalances[0]].forEach((row) => delete row.owner);
+  // Only the fee was paid, but the balances are above 2^53 and lose their last digits when the reply is parsed
+  const rounded = receipt(0, sold);
+  rounded.meta.preBalances[0] = Number('9007199254740993');
+  rounded.meta.postBalances[0] = Number('9007199254735993');
+  const failedWithoutFee = receipt(0, [[1, 1000, 1000]]);
+  failedWithoutFee.meta.err = { InstructionError: [3, { Custom: 6001 }] };
+  delete failedWithoutFee.meta.fee;
 
   it.each<[string, 'BUY' | 'SELL', () => any]>([
     ['no error but nothing moved', 'SELL', () => receipt(0, [[1, 1000, 1000]])],
@@ -104,7 +121,10 @@ describe('Solana.handleConfirmation on a landed swap', () => {
     ],
     ['the receipt belongs to another transaction', 'SELL', () => other],
     ['the receipt has no error field', 'SELL', () => withoutError],
+    ['the receipt failed but has no fee', 'SELL', () => failedWithoutFee],
     ['the node left out a token balance', 'SELL', () => receipt(240000000, [[1, 1000, undefined]])],
+    ['a token row does not say whose it is', 'BUY', () => noOwner],
+    ['the lamports are too large to be exact', 'SELL', () => rounded],
     [
       'tokens only moved between our own accounts',
       'BUY',

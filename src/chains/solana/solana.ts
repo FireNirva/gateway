@@ -2038,7 +2038,9 @@ export class Solana {
       if (!receipt) return { kind: 'unclear', reason: 'receipt not available' };
       return this._judgeSwapReceipt(receipt, signature, walletAddress, tokenIn, tokenOut);
     } catch (error: any) {
-      return { kind: 'unclear', reason: `receipt not readable: ${error.message}` };
+      // The rate limit message repeats the node URL, which the connection wrapper has already logged
+      const why = error?.statusCode === 429 ? 'node rate limit' : error?.message;
+      return { kind: 'unclear', reason: `receipt not readable: ${why}` };
     }
   }
 
@@ -2054,12 +2056,19 @@ export class Solana {
     tokenOut: string,
   ): SwapOutcome {
     const unclear = (reason: string): SwapOutcome => ({ kind: 'unclear', reason });
+    const unreadable = (field: string): never => {
+      throw new Error(`no usable ${field}`);
+    };
+    // Above 2^53 JSON parsing has already rounded the number, and a rounded balance can show income that is not there
+    const lamportsOf = (value: any): bigint =>
+      Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : unreadable('lamport value');
     const { meta, transaction } = receipt;
 
     // Before the error field: an error on another transaction's receipt says nothing about ours.
     if (transaction.signatures[0] !== signature) return unclear('receipt belongs to another transaction');
-    if (meta.err === undefined) return unclear('receipt has no error field');
+    if (typeof meta.err !== 'object' && typeof meta.err !== 'string') return unclear('receipt has no error field');
 
+    const feeLamports = lamportsOf(meta.fee);
     const fee = this.getFee(receipt);
     if (meta.err !== null) return { kind: 'failed', fee };
 
@@ -2067,56 +2076,61 @@ export class Solana {
     const walletIndex = transaction.message.accountKeys.findIndex((key: any) => key.pubkey.equals(wallet));
     if (walletIndex === -1) return unclear('wallet is not in the transaction accounts');
 
-    // One token over all of the wallet's accounts. `raw` is exact and decides whether it moved; `change` is reported.
+    // `raw` is exact and decides whether something moved; `change` is reported.
+    // One token over all of the wallet's accounts.
     const readToken = (mint: string) => {
-      const byAccount = (rows: any[]) =>
-        new Map<number, any>(
-          (rows ?? [])
-            .filter((row) => row.mint === mint && row.owner === walletAddress)
-            .map((row) => [row.accountIndex, row.uiTokenAmount]),
-        );
-      const rawOf = (amount: any) => (amount ? BigInt(amount.amount) : 0n);
+      const byAccount = (rows: any[]) => {
+        // A row that does not say which token or whose account it is may be one of ours
+        if (rows.some((row) => !row.mint || (row.mint === mint && !row.owner))) unreadable('token row');
+        const ours = rows.filter((row) => row.mint === mint && row.owner === walletAddress);
+        const indexes = ours.map((row) => row.accountIndex);
+        if (!indexes.every(Number.isSafeInteger) || new Set(indexes).size !== ours.length) unreadable('token row');
+        return new Map<number, any>(ours.map((row) => [row.accountIndex, row.uiTokenAmount]));
+      };
+      const rawOf = ({ amount }: any): bigint =>
+        typeof amount === 'string' && /^\d+$/.test(amount) ? BigInt(amount) : unreadable('token amount');
       // Nodes send uiAmount null for an empty account
-      const uiOf = (amount: any) => (amount ? (amount.uiAmount ?? Number(amount.amount) / 10 ** amount.decimals) : 0);
+      const uiOf = (amount: any) => amount.uiAmount ?? Number(amount.amount) / 10 ** amount.decimals;
+      const none = { amount: '0', uiAmount: 0 };
 
       const before = byAccount(meta.preTokenBalances);
       const after = byAccount(meta.postTokenBalances);
-      const token = { raw: 0n, change: 0, refundedRent: 0, rowMissing: false };
+      const token = { raw: 0n, change: 0, refundedRent: 0n, rowMissing: false };
       for (const index of new Set([...before.keys(), ...after.keys()])) {
         // A row on one side only is a created or closed account if that account held no lamports on the other side.
         // Otherwise the node left the row out, and its balance is unknown rather than zero.
-        if (!before.has(index) && meta.preBalances[index] !== 0) token.rowMissing = true;
+        if (!before.has(index) && lamportsOf(meta.preBalances[index]) !== 0n) token.rowMissing = true;
         if (!after.has(index)) {
-          if (meta.postBalances[index] !== 0) token.rowMissing = true;
-          token.refundedRent += meta.preBalances[index];
+          if (lamportsOf(meta.postBalances[index]) !== 0n) token.rowMissing = true;
+          token.refundedRent += lamportsOf(meta.preBalances[index]);
         }
-        token.raw += rawOf(after.get(index)) - rawOf(before.get(index));
+        const from = before.has(index) ? before.get(index) : none;
+        const to = after.has(index) ? after.get(index) : none;
+        token.raw += rawOf(to) - rawOf(from);
         // Subtract per account, then add: summing each side first changes the last digits
-        token.change += uiOf(after.get(index)) - uiOf(before.get(index));
+        token.change += uiOf(to) - uiOf(from);
       }
-      return token;
+      return Number.isFinite(token.change) ? token : unreadable('token amount');
+    };
+    // SOL is the wallet's own lamport change, so the network fee is already deducted from what is reported; whether SOL
+    // moved is judged without the fee. Rent that came back from closing the sold token's account is not proceeds.
+    const readSol = (refundedRent: bigint) => {
+      const net = lamportsOf(meta.postBalances[walletIndex]) - lamportsOf(meta.preBalances[walletIndex]) - refundedRent;
+      return { raw: net + feeLamports, change: Number(net) * LAMPORT_TO_SOL, refundedRent: 0n, rowMissing: false };
     };
 
     const nativeMint = NATIVE_MINT.toBase58();
-    const input = tokenIn === nativeMint ? null : readToken(tokenIn);
-    const output = tokenOut === nativeMint ? null : readToken(tokenOut);
-    if (input?.rowMissing || output?.rowMissing) return unclear('a token balance of the wallet is missing');
-
-    // SOL is the wallet's own lamport change, so the network fee is already deducted from it. Rent that came back from
-    // closing the sold token's account is not proceeds.
-    const lamports = meta.postBalances[walletIndex] - meta.preBalances[walletIndex] - (input?.refundedRent ?? 0);
-    const solChange = lamports * LAMPORT_TO_SOL;
-    // BigInt throws on NaN, so a lamport or fee field that is not there ends up unclear
-    const solMoved = () => BigInt(lamports + meta.fee);
-
-    if ((input ? input.raw : solMoved()) >= 0n) return unclear('the input token did not leave the wallet');
-    if ((output ? output.raw : solMoved()) <= 0n) return unclear('the output token did not reach the wallet');
+    const input = tokenIn === nativeMint ? readSol(0n) : readToken(tokenIn);
+    const output = tokenOut === nativeMint ? readSol(input.refundedRent) : readToken(tokenOut);
+    if (input.rowMissing || output.rowMissing) return unclear('a token balance of the wallet is missing');
+    if (input.raw >= 0n) return unclear('the input token did not leave the wallet');
+    if (output.raw <= 0n) return unclear('the output token did not reach the wallet');
 
     return {
       kind: 'filled',
       fee,
-      inputTokenBalanceChange: input ? input.change : solChange,
-      outputTokenBalanceChange: output ? output.change : solChange,
+      inputTokenBalanceChange: input.change,
+      outputTokenBalanceChange: output.change,
     };
   }
 
