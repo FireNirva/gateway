@@ -2074,15 +2074,16 @@ export class Solana {
     const signatures = listOf(transaction.signatures, 'signatures');
     if (signatures[0] !== signature) return unclear('receipt belongs to another transaction');
     // An error is a name or { name: details }. Anything else, null aside, does not say whether the transaction failed
-    if (meta.err !== null && (Array.isArray(meta.err) || Object.keys(meta.err ?? '').length === 0))
-      return unclear('receipt has no usable error field');
+    const errorName = typeof meta.err === 'string' ? meta.err : Object.keys(meta.err ?? {})[0];
+    if (meta.err !== null && !/^[A-Z]\w*$/.test(errorName)) return unclear('receipt has no usable error field');
 
     const feeLamports = lamportsOf(meta.fee);
     const fee = this.getFee(receipt);
     if (meta.err !== null) return { kind: 'failed', fee };
 
     const accounts = listOf(transaction.message.accountKeys, 'account keys').map((key) => key.pubkey.toBase58());
-    if (new Set(accounts).size !== accounts.length) unreadable('account keys');
+    // Transactions refer to accounts by a one byte index, so there are never more than 256
+    if (accounts.length > 256 || new Set(accounts).size !== accounts.length) unreadable('account keys');
     const walletIndex = accounts.indexOf(walletAddress);
     if (walletIndex === -1) return unclear('wallet is not in the transaction accounts');
 
@@ -2119,14 +2120,12 @@ export class Solana {
       const after = byAccount(meta.postTokenBalances);
       const token = { raw: 0n, change: 0, refundedRent: 0n, rowMissing: false };
       for (const index of new Set([...before.keys(), ...after.keys()])) {
-        // A row on one side only is an account that was created or closed: it holds lamports on the side that has the
-        // row and none on the other. Otherwise the node left the row out, and its balance is unknown rather than zero.
-        if (!before.has(index) || !after.has(index)) {
-          const preLamports = lamportsAt('preBalances', index);
-          const postLamports = lamportsAt('postBalances', index);
-          if (before.has(index) !== preLamports > 0n || after.has(index) !== postLamports > 0n) token.rowMissing = true;
-          if (!after.has(index)) token.refundedRent += preLamports;
-        }
+        // An account exists exactly while it holds lamports, and it has a row on the sides where it exists. If the two
+        // disagree the node left a row out, or kept the row of a closed account whose rent would pass for proceeds.
+        const preLamports = lamportsAt('preBalances', index);
+        const postLamports = lamportsAt('postBalances', index);
+        if (before.has(index) !== preLamports > 0n || after.has(index) !== postLamports > 0n) token.rowMissing = true;
+        if (!after.has(index)) token.refundedRent += preLamports;
         const from = before.has(index) ? before.get(index) : none;
         const to = after.has(index) ? after.get(index) : none;
         token.raw += rawOf(to) - rawOf(from);
