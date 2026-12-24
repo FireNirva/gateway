@@ -1,0 +1,135 @@
+import { PublicKey } from '@solana/web3.js';
+
+jest.mock('../../../src/services/logger', () => ({
+  logger: { info: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn() },
+  redactUrl: (url: string) => url,
+}));
+
+import { Solana } from '../../../src/chains/solana/solana';
+
+// Real handleConfirmation down to the receipt fetch; only the node's reply is synthetic.
+const SOL = 'So11111111111111111111111111111111111111112';
+const key = (byte: number) => new PublicKey(new Uint8Array(32).fill(byte));
+const WALLET = key(1).toBase58();
+const MINT = key(2).toBase58();
+const SIGNATURE = '5'.repeat(88);
+const FEE = 5000;
+const RENT = 2039280;
+
+// [account index, token amount before, after]; undefined = the node sent no row for that side
+type Row = [number, number | undefined, number | undefined];
+
+function receipt(solBeforeFee: number, rows: Row[], tokenLamports: Record<number, [number, number]> = {}): any {
+  const side = (n: 1 | 2) =>
+    rows
+      .filter((row) => row[n] !== undefined)
+      .map((row) => ({
+        accountIndex: row[0],
+        mint: MINT,
+        owner: WALLET,
+        uiTokenAmount: {
+          amount: String(Math.round(row[n] * 1e6)),
+          decimals: 6,
+          uiAmount: row[n] === 0 ? null : row[n],
+        },
+      }));
+  const lamports = (n: 0 | 1) => [1, 2].map((index) => (tokenLamports[index] ?? [RENT, RENT])[n]);
+  return {
+    transaction: {
+      signatures: [SIGNATURE],
+      message: { accountKeys: [1, 11, 12].map((byte) => ({ pubkey: key(byte) })), instructions: [] },
+    },
+    meta: {
+      err: null,
+      fee: FEE,
+      preBalances: [5e9, ...lamports(0)],
+      postBalances: [5e9 + solBeforeFee - FEE, ...lamports(1)],
+      preTokenBalances: side(1),
+      postTokenBalances: side(2),
+    },
+  };
+}
+
+function confirm(side: 'BUY' | 'SELL', reply: () => any) {
+  const solana: any = Object.create(Solana.prototype);
+  solana.connection = { getParsedTransaction: async () => reply() };
+  const [tokenIn, tokenOut] = side === 'SELL' ? [MINT, SOL] : [SOL, MINT];
+  return solana.handleConfirmation(SIGNATURE, true, {}, tokenIn, tokenOut, WALLET, side);
+}
+
+const sold: Row[] = [[1, 1000, 0]];
+const filled = (tokenIn: string, tokenOut: string, amountIn: number, amountOut: number, base: number, quote: number) =>
+  `{"signature":"${SIGNATURE}","status":1,"data":{"tokenIn":"${tokenIn}","tokenOut":"${tokenOut}",` +
+  `"amountIn":${amountIn},"amountOut":${amountOut},"fee":0.000005,` +
+  `"baseTokenBalanceChange":${base},"quoteTokenBalanceChange":${quote}}}`;
+
+describe('Solana.handleConfirmation on a landed swap', () => {
+  it('reports a real sell and a real buy exactly as before', async () => {
+    const sell = await confirm('SELL', () => receipt(240000000, sold));
+    expect(JSON.stringify(sell)).toBe(filled(MINT, SOL, 1000, 0.239995, -1000, 0.239995));
+
+    const buy = await confirm('BUY', () => receipt(-240000000 - RENT, [[1, undefined, 1000.123456]], { 1: [0, RENT] }));
+    expect(JSON.stringify(buy)).toBe(
+      filled(SOL, MINT, 0.24204428000000003, 1000.123456, 1000.123456, -0.24204428000000003),
+    );
+  });
+
+  it('reports a transaction that failed on chain as failed, with nothing swapped', async () => {
+    const failed = receipt(0, [[1, 1000, 1000]]);
+    failed.meta.err = { InstructionError: [3, { Custom: 6001 }] };
+    const result = await confirm('SELL', () => failed);
+    expect(result).toMatchObject({ signature: SIGNATURE, status: -1 });
+    expect(result.data).toMatchObject({
+      amountIn: 0,
+      amountOut: 0,
+      baseTokenBalanceChange: 0,
+      quoteTokenBalanceChange: 0,
+    });
+  });
+
+  const withoutError = receipt(240000000, sold);
+  delete withoutError.meta.err;
+  const other = receipt(240000000, sold);
+  other.transaction.signatures = ['4'.repeat(88)];
+
+  it.each<[string, 'BUY' | 'SELL', () => any]>([
+    ['no error but nothing moved', 'SELL', () => receipt(0, [[1, 1000, 1000]])],
+    ['the receipt is not available', 'SELL', () => null],
+    [
+      'the receipt fetch is rate limited',
+      'SELL',
+      () => {
+        throw Object.assign(new Error('429 Too Many Requests'), { statusCode: 429 });
+      },
+    ],
+    ['the receipt belongs to another transaction', 'SELL', () => other],
+    ['the receipt has no error field', 'SELL', () => withoutError],
+    ['the node left out a token balance', 'SELL', () => receipt(240000000, [[1, 1000, undefined]])],
+    [
+      'tokens only moved between our own accounts',
+      'BUY',
+      () =>
+        receipt(-240000000, [
+          [1, 0.3, 0],
+          [2, 0.1, 0.4],
+        ]),
+    ],
+  ])('says unknown and keeps the signature: %s', async (_name, side, reply) => {
+    const result = await confirm(side, reply);
+    expect(result).toEqual({ signature: SIGNATURE, status: 0, data: undefined });
+  });
+
+  it('counts all accounts, keeps the sign, and does not count refunded rent as proceeds', async () => {
+    const second = await confirm('SELL', () =>
+      receipt(240000000, [
+        [1, 50, 50],
+        [2, 1000, 0],
+      ]),
+    );
+    expect(second.data).toMatchObject({ amountIn: 1000, amountOut: 0.239995 });
+
+    const closed = await confirm('SELL', () => receipt(1000 + RENT, [[1, 1000, undefined]], { 1: [RENT, 0] }));
+    expect(closed).toMatchObject({ status: 1, data: { amountIn: 1000 } });
+    expect(closed.data.amountOut).toBeCloseTo(-0.000004, 12); // earned 1000 lamports, paid a 5000 lamport fee
+  });
+});

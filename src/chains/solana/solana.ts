@@ -56,6 +56,15 @@ interface TokenAccount {
   value: any;
 }
 
+/**
+ * What the receipt of a landed swap proves. 'unclear' is not a failure: the swap may have happened, the receipt just
+ * does not show it, so the caller has to check the chain before trying again.
+ */
+type SwapOutcome =
+  | { kind: 'filled'; fee: number; inputTokenBalanceChange: number; outputTokenBalanceChange: number }
+  | { kind: 'failed'; fee: number }
+  | { kind: 'unclear'; reason: string };
+
 enum TransactionResponseStatusCode {
   FAILED = -1,
   UNCONFIRMED = 0,
@@ -2015,8 +2024,108 @@ export class Solana {
   }
 
   /**
+   * Fetch the parsed receipt of a landed swap and judge it. Never throws: an error here would lose the signature of a
+   * transaction that is already on chain.
+   */
+  private async _readSwapOutcome(
+    signature: string,
+    walletAddress: string,
+    tokenIn: string,
+    tokenOut: string,
+  ): Promise<SwapOutcome> {
+    try {
+      const receipt = await this._fetchTransactionWithRetry(signature, 5, 500, true);
+      if (!receipt) return { kind: 'unclear', reason: 'receipt not available' };
+      return this._judgeSwapReceipt(receipt, signature, walletAddress, tokenIn, tokenOut);
+    } catch (error: any) {
+      return { kind: 'unclear', reason: `receipt not readable: ${error.message}` };
+    }
+  }
+
+  /**
+   * Judge a parsed receipt: the swap counts as filled only if the input left the wallet and the output reached it.
+   * Changes are signed (after - before). A field that cannot be read throws; _readSwapOutcome reports it as unclear.
+   */
+  private _judgeSwapReceipt(
+    receipt: any,
+    signature: string,
+    walletAddress: string,
+    tokenIn: string,
+    tokenOut: string,
+  ): SwapOutcome {
+    const unclear = (reason: string): SwapOutcome => ({ kind: 'unclear', reason });
+    const { meta, transaction } = receipt;
+
+    // Before the error field: an error on another transaction's receipt says nothing about ours.
+    if (transaction.signatures[0] !== signature) return unclear('receipt belongs to another transaction');
+    if (meta.err === undefined) return unclear('receipt has no error field');
+
+    const fee = this.getFee(receipt);
+    if (meta.err !== null) return { kind: 'failed', fee };
+
+    const wallet = new PublicKey(walletAddress);
+    const walletIndex = transaction.message.accountKeys.findIndex((key: any) => key.pubkey.equals(wallet));
+    if (walletIndex === -1) return unclear('wallet is not in the transaction accounts');
+
+    // One token over all of the wallet's accounts. `raw` is exact and decides whether it moved; `change` is reported.
+    const readToken = (mint: string) => {
+      const byAccount = (rows: any[]) =>
+        new Map<number, any>(
+          (rows ?? [])
+            .filter((row) => row.mint === mint && row.owner === walletAddress)
+            .map((row) => [row.accountIndex, row.uiTokenAmount]),
+        );
+      const rawOf = (amount: any) => (amount ? BigInt(amount.amount) : 0n);
+      // Nodes send uiAmount null for an empty account
+      const uiOf = (amount: any) => (amount ? (amount.uiAmount ?? Number(amount.amount) / 10 ** amount.decimals) : 0);
+
+      const before = byAccount(meta.preTokenBalances);
+      const after = byAccount(meta.postTokenBalances);
+      const token = { raw: 0n, change: 0, refundedRent: 0, rowMissing: false };
+      for (const index of new Set([...before.keys(), ...after.keys()])) {
+        // A row on one side only is a created or closed account if that account held no lamports on the other side.
+        // Otherwise the node left the row out, and its balance is unknown rather than zero.
+        if (!before.has(index) && meta.preBalances[index] !== 0) token.rowMissing = true;
+        if (!after.has(index)) {
+          if (meta.postBalances[index] !== 0) token.rowMissing = true;
+          token.refundedRent += meta.preBalances[index];
+        }
+        token.raw += rawOf(after.get(index)) - rawOf(before.get(index));
+        // Subtract per account, then add: summing each side first changes the last digits
+        token.change += uiOf(after.get(index)) - uiOf(before.get(index));
+      }
+      return token;
+    };
+
+    const nativeMint = NATIVE_MINT.toBase58();
+    const input = tokenIn === nativeMint ? null : readToken(tokenIn);
+    const output = tokenOut === nativeMint ? null : readToken(tokenOut);
+    if (input?.rowMissing || output?.rowMissing) return unclear('a token balance of the wallet is missing');
+
+    // SOL is the wallet's own lamport change, so the network fee is already deducted from it. Rent that came back from
+    // closing the sold token's account is not proceeds.
+    const lamports = meta.postBalances[walletIndex] - meta.preBalances[walletIndex] - (input?.refundedRent ?? 0);
+    const solChange = lamports * LAMPORT_TO_SOL;
+    // BigInt throws on NaN, so a lamport or fee field that is not there ends up unclear
+    const solMoved = () => BigInt(lamports + meta.fee);
+
+    if ((input ? input.raw : solMoved()) >= 0n) return unclear('the input token did not leave the wallet');
+    if ((output ? output.raw : solMoved()) <= 0n) return unclear('the output token did not reach the wallet');
+
+    return {
+      kind: 'filled',
+      fee,
+      inputTokenBalanceChange: input ? input.change : solChange,
+      outputTokenBalanceChange: output ? output.change : solChange,
+    };
+  }
+
+  /**
    * Helper function to handle transaction confirmation results
-   * Returns appropriate response object based on confirmation status
+   * Returns appropriate response object based on confirmation status:
+   *    1 the swap happened. Amounts are signed: a sale that earned less than the network fee has a negative amountOut
+   *   -1 the transaction failed on chain, or was reported as not confirmed. Nothing was swapped
+   *    0 unknown: pending, or landed but the receipt does not prove either. Check the signature before trying again
    * @param signature Transaction signature
    * @param confirmed Whether transaction was confirmed
    * @param txData Transaction data (if available)
@@ -2048,18 +2157,36 @@ export class Solana {
     };
   }> {
     if (confirmed && txData) {
-      // Transaction confirmed, extract balance changes
-      const { balanceChanges, fee } = await this.extractBalanceChangesAndFee(signature, walletAddress, [
-        tokenIn,
-        tokenOut,
-      ]);
+      // Transaction landed; that alone does not mean the swap happened
+      const outcome = await this._readSwapOutcome(signature, walletAddress, tokenIn, tokenOut);
 
-      const inputTokenBalanceChange = balanceChanges[0];
-      const outputTokenBalanceChange = balanceChanges[1];
+      if (outcome.kind === 'unclear') {
+        logger.warn(`Transaction ${signature} landed, swap outcome unknown: ${outcome.reason}`);
+        return { signature, status: 0, data: undefined };
+      }
+
+      if (outcome.kind === 'failed') {
+        logger.warn(`Transaction ${signature} failed on chain, nothing was swapped.`);
+        return {
+          signature,
+          status: -1, // FAILED
+          data: {
+            tokenIn,
+            tokenOut,
+            amountIn: 0,
+            amountOut: 0,
+            fee: outcome.fee,
+            baseTokenBalanceChange: 0,
+            quoteTokenBalanceChange: 0,
+          },
+        };
+      }
+
+      const { inputTokenBalanceChange, outputTokenBalanceChange, fee } = outcome;
 
       // Calculate actual amounts swapped
-      const amountIn = Math.abs(inputTokenBalanceChange);
-      const amountOut = Math.abs(outputTokenBalanceChange);
+      const amountIn = -inputTokenBalanceChange;
+      const amountOut = outputTokenBalanceChange;
 
       // For AMM/CLMM swaps with side information
       let baseTokenBalanceChange: number | undefined;
