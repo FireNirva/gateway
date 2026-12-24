@@ -2093,7 +2093,10 @@ export class Solana {
         const seen = new Set<number>();
         const ours = new Map<number, any>();
         for (const { accountIndex: index, mint: rowMint, owner, uiTokenAmount } of listOf(rows, 'token rows')) {
-          if (!Number.isInteger(index) || !(index in accounts) || seen.has(index)) unreadable('token row');
+          // Whoever pays the fee (0) and our wallet are plain SOL accounts, so a token row cannot be theirs
+          const canHoldTokens =
+            Number.isInteger(index) && index > 0 && index < accounts.length && index !== walletIndex;
+          if (!canHoldTokens || seen.has(index)) unreadable('token row');
           seen.add(index);
           // A row is left out only once it is known to be another token or somebody else's account
           if (addressOf(rowMint) === mint && addressOf(owner) === walletAddress) ours.set(index, uiTokenAmount);
