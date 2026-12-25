@@ -27,12 +27,22 @@ jest.mock('../../../src/services/logger', () => ({
 }));
 
 // The reads of an order go to the fake connection below. When they are retried is tested with ReadRetryBudget itself.
+// The blockhash comes as it does from a node that limited its first request: only once the accounts are accepted.
 const mockStopRetries = jest.fn();
 jest.mock('../../../src/chains/solana/readRetryBudget', () => ({
   ReadRetryBudget: class {
-    acceptAccounts = () => undefined;
+    acceptAccounts: () => void;
     close = () => mockStopRetries();
-    constructor(readonly connection: unknown) {}
+    readonly connection: unknown;
+    constructor(shared: any) {
+      const accepted = new Promise<void>((resolve) => (this.acceptAccounts = resolve));
+      const getLatestBlockhash = async (commitment: string) => {
+        const blockhash = await shared.getLatestBlockhash(commitment);
+        await accepted;
+        return blockhash;
+      };
+      this.connection = { getMultipleAccountsInfo: shared.getMultipleAccountsInfo, getLatestBlockhash };
+    }
   },
 }));
 

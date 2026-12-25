@@ -75,6 +75,42 @@ describe('ReadRetryBudget', () => {
     expect(sent).toEqual([...first, ...retried]);
   });
 
+  // A node that refuses by count, not by time, gives in only when asked often enough.
+  it.each([
+    ['a blockhash refused 4 times', 4],
+    ['a blockhash refused throughout', Infinity],
+  ])('requests the blockhash five times once the accounts are in (%s)', async (_name, refusals) => {
+    limited = (method) => sent.filter((s) => s.startsWith(method)).length <= (method === ACCOUNTS ? 3 : refusals);
+    const order = startOrder(succeed);
+    await jest.advanceTimersByTimeAsync(30_000);
+    const accounts = [`${ACCOUNTS} 0`, `${HASH} 0`, `${ACCOUNTS} 1.5`, `${ACCOUNTS} 3.5`, `${ACCOUNTS} 7.5`];
+    expect(sent).toEqual([...accounts, `${HASH} 7.5`, `${HASH} 8.5`, `${HASH} 10.5`, `${HASH} 14.5`]);
+    if (refusals === 4) await expect(order.blockhash).resolves.toEqual(VALUES[HASH]);
+    else await expect(order.blockhash).rejects.toMatchObject({ statusCode: 429 });
+  });
+
+  // The accounts skip their second request while the blockhash is out. A blockhash that was only slow
+  // left them one request short, and an order that needed all five failed.
+  it('sends the skipped accounts request as soon as a slow blockhash is in', async () => {
+    const skipping = [`${ACCOUNTS} 0`, `${HASH} 0`, `${ACCOUNTS} 1.5`, `${ACCOUNTS} 3.5`, `${ACCOUNTS} 7.5`];
+    for (const [seconds, position] of [
+      [0.6, 2],
+      [2, 3],
+      [9, 5],
+    ]) {
+      sent = [];
+      limited = (method) => method === ACCOUNTS && sent.filter((s) => s.startsWith(method)).length <= 4;
+      const order = startOrder((method, id) => {
+        const response = succeed(method, id);
+        if (method === ACCOUNTS) return response;
+        return new Promise((resolve) => setTimeout(() => resolve(response), seconds * 1000)) as any;
+      });
+      await jest.advanceTimersByTimeAsync(20_000);
+      await expect(order.accounts).resolves.toEqual([null]);
+      expect(sent).toEqual([...skipping.slice(0, position), `${ACCOUNTS} ${seconds}`, ...skipping.slice(position)]);
+    }
+  });
+
   it.each([
     ['HTTP 503', () => new Response('Service Unavailable', { status: 503 })],
     ['a dropped connection', () => Promise.reject(new TypeError('fetch failed')) as any],
