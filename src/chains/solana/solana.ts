@@ -2110,8 +2110,8 @@ export class Solana {
           : unreadable('token amount');
       const uiOf = ({ amount, uiAmount, decimals }: any): number => {
         if (typeof uiAmount === 'number' && uiAmount >= 0) return uiAmount;
-        // Nodes send uiAmount null for an empty account
-        const canDerive = (uiAmount ?? null) === null && Number.isInteger(decimals) && decimals >= 0;
+        // Nodes send uiAmount null for an empty account. A mint keeps its decimals in one byte
+        const canDerive = (uiAmount ?? null) === null && Number.isInteger(decimals) && decimals >= 0 && decimals <= 255;
         return canDerive ? Number(amount) / 10 ** decimals : unreadable('token amount');
       };
       const none = { amount: '0', uiAmount: 0 };
