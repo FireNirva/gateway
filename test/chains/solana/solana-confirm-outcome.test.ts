@@ -121,7 +121,46 @@ describe('Solana.handleConfirmation on a landed swap', () => {
   failedWithoutFee.meta.err = { InstructionError: [3, { Custom: 6001 }] };
   delete failedWithoutFee.meta.fee;
 
+  // The wallet burned the token it was asked to sell, and got back SOL that was its own: account 2 is another token
+  // account of ours, holding `lamports` before and after
+  const burned = (solBeforeFee: number, lamports: [number, number], mint: string) => {
+    const reply = receipt(solBeforeFee, sold, { 2: lamports });
+    const row = (amount: string) => ({
+      accountIndex: 2,
+      mint,
+      owner: WALLET,
+      uiTokenAmount: { amount, decimals: 9, uiAmount: Number(amount) / 1e9 || null },
+    });
+    reply.meta.preTokenBalances.push(row(String(lamports[0] - RENT)));
+    if (lamports[1] > 0) reply.meta.postTokenBalances.push(row(String(lamports[1] - RENT)));
+    return reply;
+  };
+  const wrapped = 500000000;
+  // Decimals above 308 made the balance before the sale zero, and the sale negative
+  const impossibleDecimals = receipt(240000000, [[1, 0.001, 0.0001]]);
+  Object.assign(impossibleDecimals.meta.preTokenBalances[0].uiTokenAmount, { decimals: 309, uiAmount: null });
+  Object.assign(impossibleDecimals.meta.postTokenBalances[0].uiTokenAmount, { decimals: 309, uiAmount: 1e-307 });
+  // One base unit moved between balances of 144 billion tokens, where the reported numbers change the other way
+  const hugeBalances = (from: [string, string], to: [string, string], solBeforeFee: number) => {
+    const reply = receipt(solBeforeFee, [
+      [1, 1, 1],
+      [2, 1, 1],
+    ]);
+    const amounts = (raw: string) => ({ amount: raw, decimals: 6, uiAmount: Number(raw) / 1e6 });
+    reply.meta.preTokenBalances.forEach((row: any, i: number) => (row.uiTokenAmount = amounts(from[i])));
+    reply.meta.postTokenBalances.forEach((row: any, i: number) => (row.uiTokenAmount = amounts(to[i])));
+    return reply;
+  };
+  const before: [string, string] = ['144115188075855976', '144115188075856008'];
+  const after: [string, string] = ['144115188075855986', '144115188075855997'];
+
   it.each<[string, 'BUY' | 'SELL', () => any]>([
+    ['the decimals do not fit in one byte', 'SELL', () => impossibleDecimals],
+    ['a sale is too small to report next to the balance', 'SELL', () => hugeBalances(before, after, 240000000)],
+    ['a purchase is too small to report next to the balance', 'BUY', () => hugeBalances(after, before, -240000000)],
+    ['tokens burned, rent of another token back', 'SELL', () => burned(RENT, [RENT, 0], key(3).toBase58())],
+    ['tokens burned, wrapped SOL closed', 'SELL', () => burned(wrapped + RENT, [wrapped + RENT, 0], SOL)],
+    ['tokens burned, wrapped SOL reopened', 'SELL', () => burned(wrapped, [wrapped + RENT, RENT], SOL)],
     ['no error but nothing moved', 'SELL', () => receipt(0, [[1, 1000, 1000]])],
     ['the receipt is not available', 'SELL', () => null],
     [
@@ -167,5 +206,19 @@ describe('Solana.handleConfirmation on a landed swap', () => {
     const closed = await confirm('SELL', () => receipt(1000 + RENT, [[1, 1000, undefined]], { 1: [RENT, 0] }));
     expect(closed).toMatchObject({ status: 1, data: { amountIn: 1000 } });
     expect(closed.data.amountOut).toBeCloseTo(-0.000004, 12); // earned 1000 lamports, paid a 5000 lamport fee
+  });
+
+  // PumpSwap closes the wrapped SOL account after every sale, also one that was there before
+  it('does not count SOL that was already ours as proceeds of a real sale', async () => {
+    const wrappedSol = await confirm('SELL', () => burned(240000000 + wrapped + RENT, [wrapped + RENT, 0], SOL));
+    expect(wrappedSol).toMatchObject({ status: 1, data: { amountIn: 1000 } });
+    expect(wrappedSol.data.amountOut).toBeCloseTo(0.239995, 12);
+  });
+
+  // Known limit, accepted for offline work only: the balances of this receipt are those of a real sale. If this test
+  // fails the limit has moved; update the merge note.
+  it('still reports burned tokens as sold when somebody else sent SOL in the same transaction', async () => {
+    const gift = await confirm('SELL', () => receipt(10000000, sold));
+    expect(gift).toMatchObject({ status: 1, data: { amountIn: 1000, amountOut: 0.009995 } });
   });
 });
