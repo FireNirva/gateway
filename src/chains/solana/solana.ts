@@ -2149,6 +2149,9 @@ export class Solana {
     if (input.rowMissing || output.rowMissing) return unclear('token rows and account balances do not match');
     if (input.raw >= 0n) return unclear('the input token did not leave the wallet');
     if (output.raw <= 0n) return unclear('the output token did not reach the wallet');
+    // Reported token amounts are floating point: on huge balances they lose a small change, or even turn it around
+    if (input.change >= 0 || (tokenOut !== nativeMint && output.change <= 0))
+      return unclear('the token amount is too small to report next to the balance');
 
     return {
       kind: 'filled',
