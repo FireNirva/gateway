@@ -2063,6 +2063,13 @@ export class Solana {
     // PublicKey throws on a string that is not a base58 address of 32 bytes
     const addressOf = (value: any): string =>
       typeof value === 'string' ? new PublicKey(value).toBase58() : unreadable('address');
+    const isAddress = (value: any): boolean => {
+      try {
+        return Boolean(addressOf(value));
+      } catch {
+        return false;
+      }
+    };
     // Above 2^53 JSON parsing has already rounded the number, and a rounded balance can show income that is not there
     const lamportsOf = (value: any): bigint =>
       Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : unreadable('lamport value');
@@ -2118,14 +2125,13 @@ export class Solana {
 
       const before = byAccount(meta.preTokenBalances);
       const after = byAccount(meta.postTokenBalances);
-      const token = { raw: 0n, change: 0, refundedRent: 0n, rowMissing: false };
+      const token = { raw: 0n, change: 0, rowMissing: false };
       for (const index of new Set([...before.keys(), ...after.keys()])) {
         // An account exists exactly while it holds lamports, and it has a row on the sides where it exists. If the two
         // disagree the node left a row out, or kept the row of a closed account whose rent would pass for proceeds.
         const preLamports = lamportsAt('preBalances', index);
         const postLamports = lamportsAt('postBalances', index);
         if (before.has(index) !== preLamports > 0n || after.has(index) !== postLamports > 0n) token.rowMissing = true;
-        if (!after.has(index)) token.refundedRent += preLamports;
         const from = before.has(index) ? before.get(index) : none;
         const to = after.has(index) ? after.get(index) : none;
         token.raw += rawOf(to) - rawOf(from);
@@ -2134,18 +2140,32 @@ export class Solana {
       }
       return Number.isFinite(token.change) ? token : unreadable('token amount');
     };
+    // What left our own token accounts: the rent of a closed one, and SOL that was unwrapped. It was ours before the swap,
+    // so it is not proceeds, whichever token the account was for. PumpSwap sells always close the wrapped SOL account,
+    // even one that was there before.
+    const refundedLamports = (): bigint => {
+      let refunded = 0n;
+      for (const { accountIndex: index, owner } of listOf(meta.preTokenBalances, 'token rows')) {
+        if (owner !== walletAddress && isAddress(owner)) continue; // somebody else's
+        const left = lamportsAt('preBalances', index) - lamportsAt('postBalances', index);
+        if (left <= 0n) continue;
+        if (owner !== walletAddress) unreadable('owner of a token account');
+        refunded += left;
+      }
+      return refunded;
+    };
     // SOL is the wallet's own lamport change, so a network fee it paid is already deducted from what is reported; whether
     // SOL moved is judged without that fee. The first account pays the fee: if that is somebody else, there is nothing to
-    // add back. Rent that came back from closing the sold token's account is not proceeds.
-    const readSol = (refundedRent: bigint) => {
-      const net = lamportsAt('postBalances', walletIndex) - lamportsAt('preBalances', walletIndex) - refundedRent;
+    // add back.
+    const readSol = (refunded: bigint) => {
+      const net = lamportsAt('postBalances', walletIndex) - lamportsAt('preBalances', walletIndex) - refunded;
       const paidFee = walletIndex === 0 ? feeLamports : 0n;
-      return { raw: net + paidFee, change: Number(net) * LAMPORT_TO_SOL, refundedRent: 0n, rowMissing: false };
+      return { raw: net + paidFee, change: Number(net) * LAMPORT_TO_SOL, rowMissing: false };
     };
 
     const nativeMint = NATIVE_MINT.toBase58();
     const input = tokenIn === nativeMint ? readSol(0n) : readToken(tokenIn);
-    const output = tokenOut === nativeMint ? readSol(input.refundedRent) : readToken(tokenOut);
+    const output = tokenOut === nativeMint ? readSol(refundedLamports()) : readToken(tokenOut);
     if (input.rowMissing || output.rowMissing) return unclear('token rows and account balances do not match');
     if (input.raw >= 0n) return unclear('the input token did not leave the wallet');
     if (output.raw <= 0n) return unclear('the output token did not reach the wallet');
